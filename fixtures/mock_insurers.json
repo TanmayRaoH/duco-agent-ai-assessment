@@ -1,0 +1,36 @@
+{
+  "_note": "Invented assessment fixtures. Money is rupees as strings and is converted to integer paise. The surgery date is an assumption because no input document states one.",
+  "enrollments": [
+    {"member": "Priya", "plan": "A", "role": "employee", "start": "2026-01-01"},
+    {"member": "Priya", "plan": "B", "role": "dependent", "start": "2026-01-01"},
+    {"member": "Aarav", "plan": "B", "role": "employee", "start": "2026-01-01"},
+    {"member": "Aarav", "plan": "A", "role": "dependent", "start": "2026-01-01"}
+  ],
+  "terms": [
+    {"member": "Aarav", "plan": "B", "period_start": "2026-01-01", "period_end": "2026-12-31", "deductible_remaining": "20000", "share_percent": "80", "limit_remaining": "400000"},
+    {"member": "Aarav", "plan": "A", "period_start": "2026-01-01", "period_end": "2026-12-31", "deductible_remaining": "10000", "share_percent": "90", "limit_remaining": "100000"},
+    {"member": "Priya", "plan": "A", "period_start": "2026-01-01", "period_end": "2026-12-31", "deductible_remaining": "5000", "share_percent": "90", "limit_remaining": "50000"},
+    {"member": "Priya", "plan": "B", "period_start": "2026-01-01", "period_end": "2026-12-31", "deductible_remaining": "2000", "share_percent": "80", "limit_remaining": "10000"}
+  ],
+  "lines": [
+    {"line_id": "aarav-29888", "member": "Aarav", "code": "29888", "service_date": "2026-12-15", "service_date_basis": "assumed", "billed": "350000", "write_off": "20000", "write_off_basis": "contract"},
+    {"line_id": "aarav-29881", "member": "Aarav", "code": "29881", "service_date": "2026-12-15", "service_date_basis": "assumed", "billed": "100000", "write_off": "10000", "write_off_basis": "contract"},
+    {"line_id": "priya-pt", "member": "Priya", "code": "PT-AGGREGATE", "service_date": "2026-11-04", "service_end": "2026-11-18", "billed": "30000", "write_off": "0", "write_off_basis": "contract", "code_confirmed": false}
+  ],
+  "coverage": [
+    {"line_id": "aarav-29888", "plan": "B", "covered": true, "allowed": "330000"},
+    {"line_id": "aarav-29888", "plan": "A", "covered": true, "allowed": "330000"},
+    {"line_id": "aarav-29881", "plan": "B", "covered": true, "allowed": "90000"},
+    {"line_id": "aarav-29881", "plan": "A", "covered": true, "allowed": "90000"},
+    {"line_id": "priya-pt", "plan": "A", "covered": true, "allowed": "30000"},
+    {"line_id": "priya-pt", "plan": "B", "covered": true, "allowed": "30000"}
+  ],
+  "authorizations": [
+    {"plan": "A", "code": "29888", "required": true, "status": "pending"},
+    {"plan": "B", "code": "29888", "required": true, "status": "pending"},
+    {"plan": "A", "code": "29881", "required": true, "status": "pending"},
+    {"plan": "B", "code": "29881", "required": true, "status": "pending"},
+    {"plan": "A", "code": "PT-AGGREGATE", "required": false},
+    {"plan": "B", "code": "PT-AGGREGATE", "required": false}
+  ]
+}
