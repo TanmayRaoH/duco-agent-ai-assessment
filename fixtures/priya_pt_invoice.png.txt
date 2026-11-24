@@ -1,0 +1,6 @@
+Physical Therapy Invoice
+Patient: Priya Sen
+Service dates: 2026-11-04, 2026-11-11, 2026-11-18
+Physical Therapy Evaluation and Therapeutic Exercise
+Billing note: payment pending.
+Total due: INR 30,000
