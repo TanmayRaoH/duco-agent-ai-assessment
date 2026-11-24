@@ -734,7 +734,7 @@ class ExtractTests(unittest.TestCase):
             self.assertEqual(intake.extract(folder / "scan.png"), ("Total due: INR 30,000", "OCR"))
         run.assert_called_once()
         args, kwargs = run.call_args
-        self.assertEqual(args[0][0], "tesseract")
+        self.assertEqual(args[0][0], intake.tesseract_command())
         self.assertEqual(kwargs["timeout"], 45)
         self.assertTrue(kwargs["check"])
         self.assertIsInstance(args[0], list)  # never a shell string
