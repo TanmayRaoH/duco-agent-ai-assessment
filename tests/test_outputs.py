@@ -424,6 +424,16 @@ class HoldOutputTests(unittest.TestCase):
         self.assertIsNone(report.household_patient)
         self.assertEqual(verify_outputs(report, outs), [])
 
+    def test_matched_invoice_with_ambiguous_service_date_names_the_needed_correction(self):
+        invoice = DOCS["invoice"].replace("2026-11-04", "04/11/2026")
+        report, outs = generate(invoice=invoice)
+        self.assertFalse(report.unassigned_holds)
+        self.assertIsNone(report.household_patient)
+        for key in ("response", "audio"):
+            self.assertIn("I could not use the invoice to verify the service dates.", outs[key])
+            self.assertIn("confirm the dates of the sessions", outs[key])
+        self.assertEqual(verify_outputs(report, outs), [])
+
     def test_nothing_readable_gives_an_on_hold_set_of_outputs(self):
         report, outs = generate(drop=("estimate", "invoice", "mri", "transcript"))
         self.assertEqual((report.status, report.members, outs["letters"]), (HOLD, (), []))

@@ -196,6 +196,7 @@ class Report:
     authorizations: dict  # (plan, code) -> (required, status)
     letters_not_drafted: tuple
     transcript: TranscriptRequest = None  # what the user asked; the outputs answer it
+    held_inputs: tuple = ()
 
     def amounts(self) -> set:
         found = set()
@@ -327,6 +328,7 @@ def build_report(result) -> Report:
         assumptions=assumptions, open_items=tuple(open_items), unassigned_holds=tuple(unassigned),
         household_patient=household, plan_labels=labels, authorizations=authorizations,
         letters_not_drafted=tuple(not_drafted), transcript=result.transcript or parse_transcript(None),
+        held_inputs=tuple(result.held_inputs),
     )
 
 
@@ -568,19 +570,18 @@ _DOCUMENT_NAMES = {"invoice": "the invoice", "estimate": "the surgeon's estimate
 
 
 def unusable_sentences(report: Report) -> list:
-    """A sentence for every input that could not be used and belongs to no one in particular,
-    so a document that was dropped is always named rather than silently missing."""
+    """Describe every held input, including documents already matched to a patient."""
     out = []
-    for text in report.unassigned_holds:
-        match = re.match(r"([a-z]+) / ([^:]+): (.*)", text)
-        if not match:
-            out.append(f"I could not use part of your documents: {text.rstrip('.')}.")
+    for held in report.held_inputs:
+        name = _DOCUMENT_NAMES.get(held.source, f"the {held.source}")
+        if held.source == "invoice" and held.subject == "service dates":
+            out.append("I could not use the invoice to verify the service dates. "
+                       "Please confirm the dates of the sessions or provide a clearer invoice.")
             continue
-        source, _, reason = match.groups()
-        name = _DOCUMENT_NAMES.get(source, f"the {source}")
-        first, rest = reason.split(" ", 1) if " " in reason else (reason, "")
-        reason = (first if first.isupper() and len(first) > 1 else first.lower()) + (" " + rest if rest else "")
-        out.append(f"I could not use {name}: {reason.rstrip('.')}.")
+        for reason in held.reasons:
+            first, _, rest = reason.partition(" ")
+            first = first if first.isupper() else first.lower()
+            out.append(f"I could not use {name}: {(first + ' ' + rest).strip().rstrip('.')}.")
     return list(dict.fromkeys(out))
 
 
@@ -593,6 +594,8 @@ def spoken_unusable_sentences(report: Report) -> list:
 
 def _hold_reason(member: MemberView, report: Report | None = None) -> str:
     if member.holds:
+        if member.holds[0].startswith("invoice / service dates: "):
+            return "the service dates on the invoice need confirmation"
         reason = re.sub(r"^[a-z]+ / [^:]+: ", "", member.holds[0])
         return (reason[:1].lower() + reason[1:]).rstrip(".")
     if report is not None and report.unassigned_holds:
