@@ -17,8 +17,11 @@ anything unclear is left unresolved with a review reason instead of being guesse
 import argparse
 import glob
 import json
+import os
 import re
+import shutil
 import subprocess
+import tempfile
 from datetime import date
 from pathlib import Path
 
@@ -32,6 +35,15 @@ DOCUMENTS = {
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
 SUPPORTED_SUFFIXES = IMAGE_SUFFIXES | {".pdf", ".txt"}
+WINDOWS_TESSERACT = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+
+
+def tesseract_command() -> str:
+    """Where to find Tesseract: TESSERACT_CMD, then PATH, then the standard Windows install folder."""
+    configured = os.environ.get("TESSERACT_CMD")
+    if configured:
+        return configured
+    return shutil.which("tesseract") or (str(WINDOWS_TESSERACT) if WINDOWS_TESSERACT.is_file() else "tesseract")
 
 
 class UnsupportedFileType(ValueError):
@@ -589,6 +601,134 @@ def patient_evidence(content, issues, document_name):
 
 
 # --------------------------------------------------------------------------
+# Cross-checking OCR
+# --------------------------------------------------------------------------
+#
+# Tesseract's own confidence is not a safe gate: a misread total can carry a confidence of 90
+# while a correct read in the same batch scores 35. What does work is independent reads. The
+# image is read as it is, as an enlarged and contrast-stretched copy, and as a black-and-white
+# copy. A value is released only when at least two reads give it and none contradicts it.
+# Anything else is left unresolved and flagged, so a plausible misread (30,000 read as 36,000,
+# 2026-11-11 read as 2028-11-11) is never passed on silently.
+
+OCR_READS = ("default", "enhanced", "binary")
+
+
+def _empty(value):
+    """A read that found nothing says nothing: it is neither agreement nor contradiction."""
+    if value is None or value == "":
+        return True
+    if isinstance(value, (tuple, list, set, dict)):
+        return all(_empty(item) for item in (value.values() if isinstance(value, dict) else value))
+    return False
+
+
+def _agreement(reads: dict):
+    """('agree', value) | ('conflict', reads) | ('single', value) | ('none', None) over the non-empty reads."""
+    present = {name: value for name, value in reads.items() if not _empty(value)}
+    distinct = set(present.values())
+    if not present:
+        return "none", None
+    if len(distinct) > 1:
+        return "conflict", present
+    return ("agree" if len(present) >= 2 else "single"), next(iter(distinct))
+
+
+def _facts(role, evidence):
+    patient = " ".join(((evidence.get("patient") or {}).get("name") or "").casefold().split())
+    if role == "invoice":
+        return {
+            "patient": patient, "total": evidence.get("total_paise"),
+            "service": (tuple(evidence.get("service_dates") or ()),
+                        tuple((r["start"], r["end"]) for r in evidence.get("service_ranges") or ())),
+            "invoice_date": evidence.get("invoice_date"),
+            "candidates": tuple(sorted(c["code"] for c in evidence.get("procedure_candidates") or ())),
+        }
+    if role == "estimate":
+        return {
+            "patient": patient, "lines": {l["code"]: l["amount_paise"] for l in evidence.get("lines") or ()},
+            "service": (tuple(evidence.get("service_dates") or ()),
+                        tuple((r["start"], r["end"]) for r in evidence.get("service_ranges") or ())),
+        }
+    return {"patient": patient, "acl": evidence.get("acl_tear"), "meniscus": evidence.get("meniscus_tear")}
+
+
+def _describe(reads):
+    return ", ".join(f"{name}: {value!r}" for name, value in reads.items())
+
+
+def cross_check_ocr(role, name, evidence, alternates, issues):
+    """Compare the evidence from the primary OCR read with the evidence from the other reads.
+
+    `alternates` maps a read name to the evidence built from that read (None if it read nothing).
+    Fields without agreement are cleared in `evidence` and flagged in `issues`.
+    Returns {"reads": [...], "conflicts": [...], "unverified": [...]}.
+    """
+    reads = {"default": _facts(role, evidence)}
+    reads.update({n: _facts(role, e) for n, e in alternates.items() if e})
+    conflicts, unverified = [], []
+
+    def check(field, label):
+        status, value = _agreement({n: facts.get(field) for n, facts in reads.items()})
+        if status == "conflict":
+            conflicts.append(field)
+            issues.append(f"The OCR reads of the {name} disagree about the {label} ({_describe(value)}); it was left unresolved.")
+        elif status == "single":
+            unverified.append(field)
+            issues.append(f"Only one OCR read of the {name} found the {label}; it was left unresolved because it is unverified.")
+        return status
+
+    if (evidence.get("patient") or {}).get("name") and check("patient", "patient name") != "agree":
+        evidence["patient"] = {"name": None, "source": evidence["patient"].get("source")}
+
+    if role in ("invoice", "estimate"):
+        if _facts(role, evidence)["service"] != ((), ()) and check("service", "service dates") != "agree":
+            evidence.update(service_dates=[], service_ranges=[], service_dates_status="unresolved")
+            evidence["unresolved_dates"] = list(evidence.get("unresolved_dates") or []) + [{
+                "raw": "(OCR reads disagree)", "source": "scan",
+                "reason": "the OCR reads of the service dates disagree or are unverified",
+            }]
+    if role == "invoice":
+        if evidence.get("total_paise") is not None and check("total", "invoice total") != "agree":
+            evidence["total_paise"], evidence["total_source"] = None, None
+        if evidence.get("invoice_date") and check("invoice_date", "invoice date") != "agree":
+            evidence["invoice_date"] = None
+        sets = [set(facts["candidates"]) for facts in reads.values() if facts.get("candidates") is not None]
+        common = set.intersection(*sets) if sets else set()
+        kept = [c for c in evidence.get("procedure_candidates") or [] if c["code"] in common]
+        if len(kept) != len(evidence.get("procedure_candidates") or []):
+            conflicts.append("candidates")
+            issues.append(f"The OCR reads of the {name} do not all show the same procedure description; only agreed descriptions were used.")
+            evidence["procedure_candidates"] = kept
+    elif role == "estimate":
+        lines, unresolved = [], list(evidence.get("unresolved_lines") or [])
+        for line in evidence.get("lines") or []:
+            seen = [facts["lines"].get(line["code"]) for facts in reads.values()]
+            confirmed = sum(1 for amount in seen if amount == line["amount_paise"])
+            contradicted = any(amount is not None and amount != line["amount_paise"] for amount in seen)
+            if confirmed >= 2 and not contradicted:
+                lines.append(line)
+                continue
+            (conflicts if contradicted else unverified).append(f"line {line['line']}")
+            unresolved.append({"line": line["line"], "source": line["evidence"],
+                               "reason": "the OCR reads disagree about this line" if contradicted
+                               else "only one OCR read found this line"})
+            issues.append(f"The OCR reads of the {name} {'disagree about' if contradicted else 'do not confirm'} "
+                          f"CPT {line['code']}; the line was left unresolved.")
+        evidence["lines"], evidence["unresolved_lines"] = lines, unresolved
+    elif role == "mri":
+        for field, key, label in (("acl", "acl_tear", "ACL finding"), ("meniscus", "meniscus_tear", "meniscus finding")):
+            reads_for = {n: (facts[field] if facts[field] != "not_mentioned" else None) for n, facts in reads.items()}
+            status, value = _agreement(reads_for)
+            if evidence.get(key) not in (None, "not_mentioned") and status != "agree":
+                evidence[key] = "uncertain"
+                (conflicts if status == "conflict" else unverified).append(field)
+                issues.append(f"The OCR reads of the {name} {'disagree about' if status == 'conflict' else 'do not confirm'} "
+                              f"the {label}; it is treated as uncertain.")
+    return {"reads": list(reads), "conflicts": conflicts, "unverified": unverified}
+
+
+# --------------------------------------------------------------------------
 # Files
 # --------------------------------------------------------------------------
 
@@ -611,16 +751,41 @@ def extract(path):
         except PdfReadError as error:
             raise ValueError("Unreadable PDF") from error
         return "\n\n".join(pages), "pdf text"
+    command = tesseract_command()
     result = subprocess.run(
-        ["tesseract", str(path.resolve()), "stdout", "-l", "eng"],
+        [command, str(path.resolve()), "stdout", "-l", "eng"],
         check=True, capture_output=True, encoding="utf-8", timeout=45,
     )
     if not result.stdout.strip():
         result = subprocess.run(
-            ["tesseract", str(path.resolve()), "stdout", "-l", "eng", "--psm", "11"],
+            [command, str(path.resolve()), "stdout", "-l", "eng", "--psm", "11"],
             check=True, capture_output=True, encoding="utf-8", timeout=45,
         )
     return result.stdout, "OCR"
+
+
+def ocr_alternates(path):
+    """Two more independent OCR reads of an image: enlarged with stretched contrast, and black and white.
+
+    Needs Pillow. Raises ImportError when it is missing, so a scan is never accepted on a single read.
+    """
+    from PIL import Image, ImageOps
+
+    command = tesseract_command()
+    reads = {}
+    with Image.open(path) as source:
+        gray = ImageOps.autocontrast(ImageOps.grayscale(source).resize((source.width * 2, source.height * 2), Image.LANCZOS))
+    with tempfile.TemporaryDirectory() as folder:
+        for name, image, extra in (
+            ("enhanced", gray, []),
+            ("binary", gray.point(lambda value: 255 if value > 150 else 0), ["--psm", "6"]),
+        ):
+            target = Path(folder) / f"{name}.png"
+            image.save(target)
+            done = subprocess.run([command, str(target), "stdout", "-l", "eng", *extra],
+                                  check=True, capture_output=True, encoding="utf-8", timeout=45)
+            reads[name] = done.stdout
+    return reads
 
 
 def sibling_issues(directory, name):
@@ -665,6 +830,7 @@ def run(directory, simulated=False):
             }
             continue
 
+        label = {"invoice": "invoice", "estimate": "estimate", "mri": "MRI report"}.get(role)
         evidence = {}
         if not content.strip():
             issues.append("No readable text was extracted. Supply a legible or text-searchable copy.")
@@ -675,9 +841,34 @@ def run(directory, simulated=False):
         elif role == "mri":
             evidence = mri_evidence(content, issues)
         if evidence:
-            evidence["patient"] = patient_evidence(content, issues, {"invoice": "invoice", "estimate": "estimate", "mri": "MRI report"}[role])
+            evidence["patient"] = patient_evidence(content, issues, label)
+
+        agreement, reads = None, None
+        if evidence and method == "OCR":
+            try:
+                reads = ocr_alternates(path)
+            except (OSError, ValueError, ImportError, RuntimeError, subprocess.SubprocessError) as error:
+                hint = " Install Pillow so scans can be read more than once." if isinstance(error, ImportError) else ""
+                documents[role] = {
+                    "source": name,
+                    "issues": [f"The scan could not be cross-checked ({type(error).__name__}), so none of it was used.{hint}"] + siblings,
+                }
+                continue
+            builder = {"invoice": invoice_evidence, "estimate": estimate_evidence, "mri": mri_evidence}[role]
+            alternates = {}
+            for read_name, text in reads.items():
+                if text.strip():
+                    alternate = builder(text, [])
+                    alternate["patient"] = patient_evidence(text, [], label)
+                    alternates[read_name] = alternate
+                else:
+                    alternates[read_name] = None
+            agreement = cross_check_ocr(role, label, evidence, alternates, issues)
         issues.extend(siblings)
         documents[role] = {"source": name, "method": method, "text": content, "evidence": evidence, "issues": issues}
+        if agreement is not None:
+            documents[role]["ocr_agreement"] = agreement
+            documents[role]["ocr_reads"] = {"default": content, **reads}
     status = "needs_review" if any(document["issues"] for document in documents.values()) else "extracted"
     return {"mode": "simulation" if simulated else "files", "status": status, "documents": documents}
 

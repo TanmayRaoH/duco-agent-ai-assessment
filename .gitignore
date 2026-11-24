@@ -3,3 +3,4 @@ __pycache__/
 .env
 inputs/
 outputs/
+.duco_state/

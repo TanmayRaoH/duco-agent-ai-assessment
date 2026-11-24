@@ -26,7 +26,7 @@ import tempfile
 import textwrap
 import wave
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -34,6 +34,7 @@ from xml.sax.saxutils import escape
 
 from .cob import CONDITIONAL, FINAL, HOLD, inr
 from .pipeline import add_arguments, run_from_arguments
+from .transcript import ASKS, TranscriptRequest, parse_transcript
 
 
 class OutputsBlocked(Exception):
@@ -194,6 +195,8 @@ class Report:
     plan_labels: dict
     authorizations: dict  # (plan, code) -> (required, status)
     letters_not_drafted: tuple
+    transcript: TranscriptRequest = None  # what the user asked; the outputs answer it
+    held_inputs: tuple = ()
 
     def amounts(self) -> set:
         found = set()
@@ -324,7 +327,8 @@ def build_report(result) -> Report:
         status=result.status, headline=_HEADLINES[result.status], fingerprint=result.digest, members=tuple(views),
         assumptions=assumptions, open_items=tuple(open_items), unassigned_holds=tuple(unassigned),
         household_patient=household, plan_labels=labels, authorizations=authorizations,
-        letters_not_drafted=tuple(not_drafted),
+        letters_not_drafted=tuple(not_drafted), transcript=result.transcript or parse_transcript(None),
+        held_inputs=tuple(result.held_inputs),
     )
 
 
@@ -432,9 +436,33 @@ def _safe(text):
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", text).strip("_") or "x"
 
 
-def build_letters(report: Report) -> list:
+def selected_plans(report: Report):
+    """The plans the user wants letters for: all of them, or only the insurers they named.
+
+    Returns (plans, notes). "Both insurers" or no named insurer means all plans. A name that
+    matches no plan is reported and ignored, and if nothing matches every plan is used.
+    """
+    request = report.transcript
+    if request is None or request.all_insurers or not request.insurers_named:
+        return sorted(report.plan_labels), []
+    chosen, notes = set(), []
+    for token in request.insurers_named:
+        wanted = token.casefold().replace("-", " ").replace("#", " ")
+        wanted = " ".join(wanted.split())
+        matched = {plan for plan, label in report.plan_labels.items()
+                   if wanted == label.split(" (")[0].casefold() or wanted == f"plan {plan}".casefold()}
+        if matched:
+            chosen |= matched
+        else:
+            notes.append(f"I could not match '{token}' to either insurer.")
+    return (sorted(chosen), notes) if chosen else (sorted(report.plan_labels), notes)
+
+
+def build_letters(report: Report, plans=None) -> list:
     letters = []
     for plan in sorted(report.plan_labels):
+        if plans is not None and plan not in plans:
+            continue
         for member in report.members:
             entries = []
             for line in member.lines:
@@ -513,6 +541,213 @@ def _letter(report, plan, member, entries):
             "", "Yours sincerely,", "[Sender's name and relationship to the patient]"]
     codes = tuple(line.code for line, _, _ in entries)
     return Letter(plan, member.member, f"preauth_{_safe(plan)}_{_safe(member.member)}.txt", "\n".join(out) + "\n", codes)
+
+
+# --------------------------------------------------------------------------
+# 2b. Answers to what the user asked
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Answer:
+    ask: str
+    heading: str
+    written: tuple  # sentences for response.md, with written amounts
+    spoken: tuple  # the same sentences for the audio, with amounts in words
+    facts: dict  # the answer as data, so a test can compare it with the engine
+
+
+def _what(lines) -> str:
+    """How a procedure is named in a sentence: the code for a numeric CPT code, else a short description."""
+    parts = []
+    for line in lines:
+        parts.append(f"CPT {line.code}" if line.code.isdigit() else (line.description.split(" (")[0].strip().lower() or f"CPT {line.code}"))
+    parts = list(dict.fromkeys(parts))
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+_DOCUMENT_NAMES = {"invoice": "the invoice", "estimate": "the surgeon's estimate", "mri": "the MRI report",
+                   "insurer": "the insurer's data", "transcript": "your message"}
+
+
+def unusable_sentences(report: Report) -> list:
+    """Describe every held input, including documents already matched to a patient."""
+    out = []
+    for held in report.held_inputs:
+        name = _DOCUMENT_NAMES.get(held.source, f"the {held.source}")
+        if held.source == "invoice" and held.subject == "service dates":
+            out.append("I could not use the invoice to verify the service dates. "
+                       "Please confirm the dates of the sessions or provide a clearer invoice.")
+            continue
+        for reason in held.reasons:
+            first, _, rest = reason.partition(" ")
+            first = first if first.isupper() else first.lower()
+            out.append(f"I could not use {name}: {(first + ' ' + rest).strip().rstrip('.')}.")
+    return list(dict.fromkeys(out))
+
+
+def spoken_unusable_sentences(report: Report) -> list:
+    """The same notices for the ear: the reason only. Quoted scan text (CPT codes, garbled amounts) is
+    useful to read and meaningless to hear, so the quoted part is dropped."""
+    out = [re.sub(r":? '[^']*'\.$", ".", sentence) for sentence in unusable_sentences(report)]
+    return list(dict.fromkeys(out))
+
+
+def _hold_reason(member: MemberView, report: Report | None = None) -> str:
+    if member.holds:
+        if member.holds[0].startswith("invoice / service dates: "):
+            return "the service dates on the invoice need confirmation"
+        reason = re.sub(r"^[a-z]+ / [^:]+: ", "", member.holds[0])
+        return (reason[:1].lower() + reason[1:]).rstrip(".")
+    if report is not None and report.unassigned_holds:
+        return "some of your documents could not be used"
+    return "an input is unresolved"
+
+
+def _order_groups(member: MemberView) -> dict:
+    groups = {}
+    for line in member.lines:
+        first, second = line.shares[0], (line.shares[1] if len(line.shares) > 1 else None)
+        groups.setdefault((first.plan, second.plan if second else None), []).append(line)
+    return groups
+
+
+def order_sentences(report: Report, member: MemberView) -> list:
+    if not member.totals:
+        return [f"I cannot say who pays first for {member.name} yet, because {_hold_reason(member, report)}."]
+    out = []
+    for (first_plan, second_plan), lines in _order_groups(member).items():
+        first = report.plan_labels.get(first_plan, f"Plan {first_plan}")
+        if second_plan:
+            second = report.plan_labels.get(second_plan, f"Plan {second_plan}")
+            out.append(f"For {member.name}'s {_what(lines)}, {first} pays first and {second} pays second.")
+        else:
+            out.append(f"For {member.name}'s {_what(lines)}, {first} is the only plan, so it pays.")
+    out.extend(dict.fromkeys(line.order_reason for line in member.lines))
+    return out
+
+
+def owe_sentences(report: Report, member: MemberView, fmt) -> list:
+    if not member.totals:
+        return [f"I cannot give a figure for {member.name} yet, because {_hold_reason(member, report)}."]
+    t, plans = member.totals, _plan_totals(member)
+    out = [f"{member.name}'s care is billed at {fmt(t['billed'])}. The provider writes off {fmt(t['write_off'])}."]
+    out += [f"{report.plan_labels.get(plan, 'Plan ' + plan)} is expected to pay {fmt(paid)}." for plan, paid in plans.items()]
+    out.append(f"{member.name} would pay an estimated {fmt(t['patient'])} out of pocket.")
+    return out
+
+
+def household_sentence(report: Report, fmt) -> str:
+    if report.household_patient is not None:
+        return f"In total, your family would pay an estimated {fmt(report.household_patient)} out of pocket."
+    return "I cannot give a total out of pocket amount until everything on hold is resolved."
+
+
+def _requirement(report: Report, line: LineView, plan: str):
+    return report.authorizations.get((plan, line.code), (None, None))
+
+
+def build_answers(report: Report, needed: list, notes: list) -> list:
+    """One answer for each question the user asked, in the order they asked. A question that was
+    declined or never asked gets no answer. Every answer is built only from the report."""
+    request, answers = report.transcript, []
+    for ask in request.asks:
+        if ask == "payment_order":
+            written, facts = [], {"order": {}, "held": []}
+            for member in report.members:
+                written += order_sentences(report, member)
+                if member.totals:
+                    facts["order"][member.member] = [
+                        {"codes": [l.code for l in lines], "first": first, "second": second}
+                        for (first, second), lines in _order_groups(member).items()]
+                else:
+                    facts["held"].append(member.member)
+            heading = "Who pays first"
+        elif ask == "out_of_pocket":
+            written = []
+            for member in report.members:
+                written += owe_sentences(report, member, inr)
+            written.append(household_sentence(report, inr))
+            facts = {"owe": {m.member: (m.totals["patient"] if m.totals else None) for m in report.members},
+                     "household": report.household_patient}
+            answers.append(Answer(ask, "What you may owe", tuple(written), tuple(
+                s for member in report.members for s in owe_sentences(report, member, rupees_in_words))
+                + (household_sentence(report, rupees_in_words),), facts))
+            continue
+        else:
+            written, facts = _letter_sentences(report, needed, notes)
+            heading = "Pre-authorization letters"
+        answers.append(Answer(ask, heading, tuple(written), tuple(written), facts))
+    return answers
+
+
+def _letter_sentences(report: Report, needed: list, notes: list):
+    request, out = report.transcript, []
+    selected = set(selected_plans(report)[0])
+    declined = "preauth_letters" in request.declined
+    facts = {"needed": [{"plan": l.plan, "member": l.member, "codes": list(l.codes)} for l in needed],
+             "declined": declined, "no_letter_needed": [], "held": []}
+    if declined:
+        out.append("You said you do not need the pre-authorization letters, so I did not draft any.")
+    members = {m.member: m for m in report.members}
+    if needed:
+        out.append(f"{number_in_words(len(needed)).capitalize()} pre-authorization "
+                   f"{'letter is' if len(needed) == 1 else 'letters are'} needed{' (not drafted)' if declined else ''}.")
+        groups = {}
+        for letter in needed:
+            groups.setdefault((letter.member, letter.codes), []).append(letter)
+        for (member_id, codes), letters in groups.items():
+            member = members[member_id]
+            lines = [l for l in member.lines if l.code in codes]
+            labels = " and for ".join(report.plan_labels[l.plan] for l in sorted(letters, key=lambda l: l.plan))
+            out.append(f"For {member.name}'s {_what(lines)}, a letter is needed for {labels}.")
+    for member in report.members:
+        if not member.totals:
+            out.append(f"I cannot say which letters {member.name} needs yet, because {_hold_reason(member, report)}.")
+            facts["held"].append(member.member)
+            continue
+        for line in member.lines:
+            states = [(share, *_requirement(report, line, share.plan)) for share in line.shares if share.plan in selected]
+            if any(l.member == member.member and line.code in l.codes for l in needed):
+                continue  # a letter is needed, and the sentence above already says so
+            if states and all(required is False for _, required, _ in states):
+                out.append(f"{member.name}'s {_what([line])} needs no pre-authorization.")
+                facts["no_letter_needed"].append({"member": member.member, "code": line.code})
+            for share, required, status in states:
+                if required is None:
+                    out.append(f"I could not tell whether {share.label} requires pre-authorization for {member.name}'s {_what([line])}.")
+                elif required and status == "approved":
+                    out.append(f"Pre-authorization for {member.name}'s {_what([line])} is already approved at {share.label}, so no letter is needed there.")
+    if not needed and not any(m.totals is None for m in report.members) and not facts["no_letter_needed"] \
+            and not any("could not tell" in s or "already approved" in s for s in out):
+        out.append("No pre-authorization letters are needed.")
+    out.extend(notes)
+    if needed and not declined:
+        out.append(f"I prepared {number_in_words(len(needed))} draft {'letter' if len(needed) == 1 else 'letters'}. "
+                   "Please read them before you send anything.")
+    return out, facts
+
+
+def build_response(report: Report, answers: list) -> str:
+    request = report.transcript
+    out = ["# Response to your message", "", f"**{report.headline}**", "", f"Result reference: `{report.fingerprint}`", ""]
+    if report.status == CONDITIONAL:
+        out += ["Everything below is a conditional estimate. Nothing has been sent to any insurer.", ""]
+    elif report.status == HOLD:
+        out += ["This claim is on hold. Figures appear only for people whose inputs are all resolved. "
+                "Nothing has been sent to any insurer.", ""]
+    out += [f"> {request.evidence[ask]}" for ask in request.asks if ask in request.evidence] or []
+    out += [""] if request.evidence else []
+    out += [f"_{issue}_" for issue in request.issues] + ([""] if request.issues else [])
+    for ask in request.declined:
+        out += [f"You said you do not need: {ask.replace('_', ' ')}. I left it out.", ""]
+    for answer in answers:
+        out += [f"## {answer.heading}", ""] + [f"- {line}" for line in answer.written] + [""]
+    unusable = unusable_sentences(report)
+    if unusable:
+        out += ["## Documents I could not use", ""] + [f"- {line}" for line in unusable] + [""]
+    if report.assumptions:
+        out += ["## What this depends on", ""] + [f"- {a}" for a in report.assumptions] + [""]
+    return "\n".join(out).rstrip() + "\n"
 
 
 # --------------------------------------------------------------------------
@@ -618,31 +853,22 @@ def speakable(text: str) -> str:
     return "".join(piece if index % 2 else words(piece) for index, piece in enumerate(pieces))
 
 
-def build_audio_script(report: Report, letters: list) -> str:
-    say = rupees_in_words
+def build_audio_script(report: Report, letters: list, answers: list | None = None, drafted: bool = True) -> str:
+    """The spoken briefing: the status, then the answers in the order they were asked, then what is still open."""
     s = []
+    request = report.transcript
     if report.status == CONDITIONAL:
         s.append("This is a conditional estimate. It is not final, and nothing has been sent to either insurer.")
     elif report.status == HOLD:
         s.append("This claim is on hold. I can only give figures where every input is resolved, and nothing has been sent to either insurer.")
     else:
         s.append("This estimate uses documented inputs. Please review it before relying on it. Nothing has been sent to either insurer.")
-    for member in report.members:
-        if not member.totals:
-            reason = re.sub(r"^[a-z]+ / [^:]+: ", "", member.holds[0]) if member.holds else "an input is unresolved"
-            reason = reason[:1].lower() + reason[1:]
-            s.append(f"I cannot give a figure for {member.name} yet, because {reason.rstrip('.')}.")
-            continue
-        s.extend(dict.fromkeys(line.order_reason for line in member.lines))
-        t, plans = member.totals, _plan_totals(member)
-        s.append(f"{member.name}'s care is billed at {say(t['billed'])}. The provider writes off {say(t['write_off'])}.")
-        for plan in plans:
-            s.append(f"{report.plan_labels.get(plan, 'Plan ' + plan)} is expected to pay {say(plans[plan])}.")
-        s.append(f"{member.name} would pay {say(t['patient'])} out of pocket.")
-    if report.household_patient is not None:
-        s.append(f"In total, your family would pay about {say(report.household_patient)} out of pocket.")
-    elif any(not m.totals for m in report.members):
-        s.append("I cannot give a total out of pocket amount until everything on hold is resolved.")
+    s.extend(request.issues)
+    for ask in request.declined:
+        s.append(f"You said you do not need the {ask.replace('_', ' ').replace('preauth letters', 'pre-authorization letters')}, so I left that out.")
+    for answer in answers or []:
+        s.extend(answer.spoken)
+    s.extend(spoken_unusable_sentences(report))
     s.extend(report.assumptions)
     kinds = [kind for kind, _ in report.open_items]
     pending = kinds.count("authorization")
@@ -658,12 +884,11 @@ def build_audio_script(report: Report, letters: list) -> str:
     if "review" in kinds:
         s.append("Other details flagged during review, such as billed units that the documents do not state, also need confirming. "
                  "They are listed in the written breakdown.")
-    if letters:
+    if letters and "preauth_letters" not in request.asks and drafted:
         names = " and ".join(sorted({report.plan_labels[l.plan] for l in letters}))
-        s.append(f"I prepared {number_in_words(len(letters))} draft pre-authorization {'letter' if len(letters) == 1 else 'letters'}, for {names}.")
-    else:
-        s.append("I did not prepare any pre-authorization letters.")
-    s.append("Please read the written breakdown and the draft letters before you send anything.")
+        s.append(f"I also prepared {number_in_words(len(letters))} draft pre-authorization {'letter' if len(letters) == 1 else 'letters'}, for {names}.")
+    s.append("Please read the written breakdown before you rely on any figure." if not letters or not drafted
+             else "Please read the written breakdown and the draft letters before you send anything.")
     return "\n".join(speakable(sentence) for sentence in s) + "\n"
 
 
@@ -745,14 +970,29 @@ def _labelled_figures(report: Report, outputs: dict) -> list:
         for line in member.lines:
             cells = [inr(line.billed), inr(line.write_off)] + [inr(s.payment) for s in line.shares] + [inr(line.patient)]
             required.append(("breakdown", "| " + " | ".join(cells) + " |"))
-        required.append(("audio", f"{member.name}'s care is billed at {rupees_in_words(t['billed'])}."))
-        required.append(("audio", f"{member.name} would pay {rupees_in_words(t['patient'])} out of pocket."))
-        for plan, paid in _plan_totals(member).items():
-            required.append(("audio", f"{speakable(report.plan_labels.get(plan, 'Plan ' + plan))} is expected to pay {rupees_in_words(paid)}."))
     if report.household_patient is not None:
         required.append(("svg", escape(f"Out of pocket in total: {inr(report.household_patient)}")))
         required.append(("breakdown", f"**{inr(report.household_patient)}** across everyone above"))
-        required.append(("audio", f"{rupees_in_words(report.household_patient)} out of pocket."))
+    # Each question that was asked must be answered, in the response and in the audio, as the report states it.
+    request = report.transcript
+    for member in report.members:
+        if request.wants("out_of_pocket"):
+            for sentence in owe_sentences(report, member, inr):
+                required.append(("response", sentence))
+            for sentence in owe_sentences(report, member, rupees_in_words):
+                required.append(("audio", speakable(sentence)))
+        if request.wants("payment_order"):
+            for sentence in order_sentences(report, member):
+                required.append(("response", sentence))
+                required.append(("audio", speakable(sentence)))
+    if request.wants("out_of_pocket"):
+        required.append(("response", household_sentence(report, inr)))
+        required.append(("audio", speakable(household_sentence(report, rupees_in_words))))
+    # A document that could not be used must be named in the response and in the audio, never dropped quietly.
+    for sentence in unusable_sentences(report):
+        required.append(("response", sentence))
+    for sentence in spoken_unusable_sentences(report):
+        required.append(("audio", speakable(sentence)))
     for letter in outputs["letters"]:
         member = next(m for m in report.members if m.member == letter.member)
         expected_payments = []
@@ -775,7 +1015,7 @@ def verify_outputs(report: Report, outputs: dict) -> list:
     problems = []
     allowed = report.amounts()
     corpus = {"breakdown": outputs["breakdown"], "svg": outputs["svg"], "audio": outputs["audio"],
-              **{f"letter {l.filename}": l.text for l in outputs["letters"]}}
+              "response": outputs["response"], **{f"letter {l.filename}": l.text for l in outputs["letters"]}}
     for name, text in _labelled_figures(report, outputs):
         if isinstance(text, tuple):
             found = [money_tokens(line)[0] for line in corpus[name].splitlines()
@@ -784,9 +1024,10 @@ def verify_outputs(report: Report, outputs: dict) -> list:
                 problems.append(f"{name}: its payment lines {found} are not this plan's validated payments {text[1]}.")
         elif text not in corpus[name]:
             problems.append(f"{name}: missing '{text}' as the validated result states it.")
-    texts = {"breakdown": outputs["breakdown"], "svg": outputs["svg"], **{f"letter {l.filename}": l.text for l in outputs["letters"]}}
+    texts = {"breakdown": outputs["breakdown"], "svg": outputs["svg"], "response": outputs["response"],
+             **{f"letter {l.filename}": l.text for l in outputs["letters"]}}
     wording = {"breakdown": outputs["breakdown"], "svg": outputs["svg"], "audio": outputs["audio"],
-               **{f"letter {l.filename}": l.text for l in outputs["letters"]}}
+               "response": outputs["response"], **{f"letter {l.filename}": l.text for l in outputs["letters"]}}
     for name, text in texts.items():
         stray = [m for m in money_tokens(text) if m not in allowed]
         if stray:
@@ -819,10 +1060,10 @@ def verify_outputs(report: Report, outputs: dict) -> list:
                     problems.append(f"{name}: does not mention {member.name}, who is on hold.")
             continue
         patient = member.totals["patient"]
-        for name in ("breakdown", "svg"):
+        for name in ("breakdown", "svg") + (("response",) if report.transcript.wants("out_of_pocket") else ()):
             if patient not in money_tokens(texts[name]):
                 problems.append(f"{name}: missing {member.name}'s out-of-pocket amount.")
-        if patient not in spoken_amounts(outputs["audio"]):
+        if report.transcript.wants("out_of_pocket") and patient not in spoken_amounts(outputs["audio"]):
             problems.append(f"audio: missing {member.name}'s out-of-pocket amount.")
         if sum(a for _, _, a in _flow_segments(member, report.plan_labels)) != member.totals["billed"]:
             problems.append(f"{member.name}: the flow segments do not add up to the billed amount.")
@@ -849,11 +1090,19 @@ def verify_outputs(report: Report, outputs: dict) -> list:
 
 def build_outputs(result) -> tuple:
     report = build_report(result)
-    letters = build_letters(report)
-    script = build_audio_script(report, letters)
+    plans, notes = selected_plans(report)
+    needed = build_letters(report, plans)
+    declined = "preauth_letters" in report.transcript.declined
+    letters = [] if declined else needed  # a letter is never drafted when the user said they do not want one
+    if declined:
+        report = replace(report, letters_not_drafted=report.letters_not_drafted
+                         + ("You said you do not need the pre-authorization letters, so none were drafted.",))
+    answers = build_answers(report, needed, notes)
+    script = build_audio_script(report, letters, answers, drafted=not declined)
     outputs = {
         "breakdown": build_breakdown(report), "letters": letters, "svg": build_svg(report), "audio": script,
         "transcript": script + f"\n[Result reference: {report.fingerprint}]\n", "ssml": build_ssml(script, report.fingerprint),
+        "response": build_response(report, answers), "answers": answers, "letters_needed": needed,
     }
     problems = verify_outputs(report, outputs)
     if problems:
@@ -885,7 +1134,7 @@ def write_outputs(result, directory: Path, audio: bool = False, synthesizer=None
     (directory / "letters").mkdir(exist_ok=True)
     _remove_previous(directory)
     files = {
-        "payment_breakdown.md": outputs["breakdown"], "cost_flow.svg": outputs["svg"],
+        "response.md": outputs["response"], "payment_breakdown.md": outputs["breakdown"], "cost_flow.svg": outputs["svg"],
         "briefing_transcript.txt": outputs["transcript"], "briefing.ssml": outputs["ssml"],
         **{f"letters/{l.filename}": l.text for l in outputs["letters"]},
     }
@@ -903,6 +1152,7 @@ def write_outputs(result, directory: Path, audio: bool = False, synthesizer=None
             audio_note = str(error)
     manifest = {
         "fingerprint": report.fingerprint, "status": report.status, "headline": report.headline,
+        "asks": list(report.transcript.asks), "declined": list(report.transcript.declined),
         "letters": [{"plan": l.plan, "member": l.member, "file": f"letters/{l.filename}", "codes": list(l.codes)} for l in outputs["letters"]],
         "letters_not_drafted": list(report.letters_not_drafted), "audio_error": audio_note, "files": written,
     }

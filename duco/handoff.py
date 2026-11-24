@@ -120,7 +120,10 @@ class _Builder:
         patient = evidence.get("patient") or {}
         name = patient.get("name")
         if not name:
-            self.hold(role, "patient", ["The document does not name a single patient, so it cannot be matched to a member."])
+            if patient.get("source"):  # a name was printed but could not be read reliably
+                self.hold(role, "patient", ["The patient name could not be read reliably, so the document cannot be matched to a member."])
+            else:
+                self.hold(role, "patient", ["The document does not name a single patient, so it cannot be matched to a member."])
             return None
         try:
             ids = self.lookup(f"member lookup for the {role}", "find_members", name)
@@ -287,7 +290,7 @@ def build_claim(intake: dict, api, options: HandoffOptions | None = None) -> Han
         evidence = _document(intake, "estimate")["evidence"]
         member = builder.member_for("estimate", evidence)
         for item in evidence.get("unresolved_lines", []):
-            builder.hold("estimate", f"line {item['line']}", [f"{item['reason'].capitalize()}: '{item['source']}'."], member)
+            builder.hold("estimate", f"line {item['line']}", [f"{item['reason'][:1].upper() + item['reason'][1:]}: '{item['source']}'."], member)
         if not evidence.get("lines") and not evidence.get("unresolved_lines"):
             # Without this, a surgery estimate with no readable procedure line would silently drop out of the result.
             builder.hold("estimate", "procedure lines", [
