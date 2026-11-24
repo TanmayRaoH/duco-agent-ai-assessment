@@ -222,7 +222,8 @@ class BaselineOutputTests(unittest.TestCase):
             self.assertIn(expected, amounts)
         self.assertTrue(script.startswith("This is a conditional estimate."))
         self.assertIn("Four pre-authorization requests are not yet confirmed by the insurers.", script)
-        self.assertIn("I prepared two draft pre-authorization letters, for Insurer1, Plan A and Insurer2, Plan B.", script)
+        self.assertIn("I prepared two draft letters. Please read them before you send anything.", script)
+        self.assertIn("a letter is needed for Insurer1, Plan A and for Insurer2, Plan B", script)
         self.assertLess(script.index("Insurer2, Plan B is expected to pay three lakh twenty thousand rupees"),
                         script.index("Insurer1, Plan A is expected to pay eighty-one thousand rupees"))
         self.assertIn("The surgery date is assumed to be 15 December 2026.", script)
@@ -310,7 +311,7 @@ class TamperingTests(unittest.TestCase):
         self.assertTrue(any("audio" in p for p in problems))
 
     def test_a_missing_out_of_pocket_amount(self):
-        bad = self.outs["audio"].replace("Aarav Sen would pay nineteen thousand rupees out of pocket.", "")
+        bad = self.outs["audio"].replace("Aarav Sen would pay an estimated nineteen thousand rupees out of pocket.", "")
         self.assertTrue(any("out-of-pocket" in p for p in self.check(audio=bad, transcript=bad + self.report.fingerprint)))
 
     def test_a_missing_result_reference(self):
@@ -378,7 +379,8 @@ class HoldOutputTests(unittest.TestCase):
         self.assertIn("**On hold. No figures are shown for this person.**", outs["breakdown"])
         self.assertIn("I cannot give a figure for Aarav Sen yet", outs["audio"])
         self.assertIn("I cannot give a total out of pocket amount until everything on hold is resolved.", outs["audio"])
-        self.assertIn("I did not prepare any pre-authorization letters.", outs["audio"])
+        self.assertIn("I cannot say which letters Aarav Sen needs yet", outs["audio"])
+        self.assertNotIn("I prepared", outs["audio"])
         self.assertIn("No letters were drafted for Aarav Sen because part of the claim is on hold.", outs["breakdown"])
         self.assertIn("ON HOLD", outs["svg"])
         self.assertIn(("₹3,100"), outs["breakdown"])  # Priya, fully resolved, is still reported
@@ -485,7 +487,8 @@ class AuthorizationLetterTests(unittest.TestCase):
                     a["status"] = "approved"
         report, outs = generate(mutate=approve)
         self.assertEqual(outs["letters"], [])
-        self.assertIn("I did not prepare any pre-authorization letters.", outs["audio"])
+        self.assertNotIn("I prepared", outs["audio"])
+        self.assertIn("already approved at", outs["audio"])  # the data holds an approval, so the word is allowed
         self.assertNotIn("not yet confirmed by the insurers", outs["audio"])
         self.assertEqual(verify_outputs(report, outs), [])
 
@@ -618,7 +621,7 @@ class WriteOutputTests(unittest.TestCase):
     def test_files_manifest_and_hashes(self):
         manifest = write_outputs(self.result, self.out)
         self.assertEqual(set(manifest["files"]), {
-            "payment_breakdown.md", "cost_flow.svg", "briefing_transcript.txt", "briefing.ssml",
+            "response.md", "payment_breakdown.md", "cost_flow.svg", "briefing_transcript.txt", "briefing.ssml",
             "letters/preauth_A_MBR-1001.txt", "letters/preauth_B_MBR-1001.txt"})
         saved = json.loads((self.out / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(saved, manifest)

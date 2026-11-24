@@ -19,6 +19,7 @@ from .cob import HOLD, Evaluation, LineResult, evaluate
 from .handoff import AssumedDate, HandoffOptions, build_claim
 from .insurers import InsurerError, MockInsurerAPI
 from .mock_data import console_symbol, render
+from .transcript import TranscriptRequest, parse_transcript
 from .validate import validate
 
 
@@ -38,6 +39,7 @@ class PipelineResult:
     insurers: dict = field(default_factory=dict)  # plan id -> insurer name, for the outputs
     details: dict = field(default_factory=dict)  # line id -> description and quoted clinical support
     assumed_dates: tuple = ()  # AssumedDate values used, so outputs can state them in plain words
+    transcript: TranscriptRequest | None = None  # what the user asked, so the outputs answer it
 
     @property
     def validated(self) -> bool:
@@ -51,7 +53,7 @@ class PipelineResult:
             "lookup_failures": self.lookup_failures, "validation_problems": self.validation_problems,
             "intake_issues": self.intake_issues, "members": self.members, "names": self.names,
             "insurers": self.insurers, "details": self.details, "assumed_dates": self.assumed_dates,
-            "evaluation": self.evaluation,
+            "transcript": self.transcript, "evaluation": self.evaluation,
         })
 
     @property
@@ -84,8 +86,26 @@ def _withhold(evaluation, reasons):
     return Evaluation(status=HOLD, lines=lines, holds=("Validation failed; no figures are released.",))
 
 
+def lookup_stage(intake_result: dict, api, options: HandoffOptions | None = None):
+    """Stage 2: match patients and ask the insurers. Reads only, so repeating it is always safe."""
+    return build_claim(intake_result, api, options)
+
+
+def read_transcript(intake_result: dict) -> TranscriptRequest:
+    """What the user asked, from the transcript document. An unreadable transcript is a defaulted request."""
+    document = (intake_result.get("documents") or {}).get("transcript") or {}
+    request = parse_transcript(document.get("text"))
+    if not document.get("text"):
+        request = replace(request, issues=request.issues + ("The user's message could not be read.",))
+    return request
+
+
 def run_pipeline(intake_result: dict, api, options: HandoffOptions | None = None) -> PipelineResult:
-    handoff = build_claim(intake_result, api, options)
+    return validation_stage(lookup_stage(intake_result, api, options), intake_result, api)
+
+
+def validation_stage(handoff, intake_result: dict, api) -> PipelineResult:
+    """Stage 3: run the COB engine, then check every figure with an independent calculation."""
     evaluation = evaluate(handoff.request)
     problems = tuple(validate(handoff.request, evaluation))
     if problems:
@@ -111,6 +131,7 @@ def run_pipeline(intake_result: dict, api, options: HandoffOptions | None = None
         assumptions=handoff.assumptions, lookup_failures=handoff.lookup_failures, validation_problems=problems,
         intake_status=intake_result.get("status", "needs_review"), intake_issues=issues, members=handoff.members,
         names=names, insurers=insurers, details=handoff.details or {}, assumed_dates=handoff.assumed_dates,
+        transcript=read_transcript(intake_result),
     )
 
 
