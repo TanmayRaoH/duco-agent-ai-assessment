@@ -344,8 +344,21 @@ class LetterScopeTests(unittest.TestCase):
         facts = answer(got, "preauth_letters").facts
         self.assertEqual((facts["needed"], got["letters"]), ([], []))
         self.assertIn("is already approved at Insurer1 (Plan A), so no letter is needed there.", got["response"])
+        self.assertNotIn("is still pending with", got["response"])
         self.assertNotIn("No pre-authorization letters are needed.", got["response"])
         self.assertEqual(verify_outputs(report, got), [])
+
+    def test_pending_note_reflects_the_status_of_each_plan_and_code(self):
+        _, _, baseline = outs()
+        self.assertIn("is still pending with Insurer1 (Plan A) and Insurer2 (Plan B).", baseline["response"])
+
+        def mixed(data):
+            for code in ("29888", "29881"):
+                row(data, "authorizations", plan="A", code=code)["status"] = "approved"
+            row(data, "authorizations", plan="B", code="29881")["status"] = None
+        _, got = build_outputs(run(mutate=mixed))
+        notes = [line for line in got["response"].splitlines() if "is still pending with" in line]
+        self.assertEqual(notes, ["- Pre-authorization for Aarav Sen's CPT 29888 is still pending with Insurer2 (Plan B)."])
 
     def test_an_unknown_requirement_is_reported_not_guessed(self):
         def forget(data):

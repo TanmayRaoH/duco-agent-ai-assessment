@@ -745,8 +745,21 @@ def build_response(report: Report, answers: list) -> str:
     unusable = unusable_sentences(report)
     if unusable:
         out += ["## Documents I could not use", ""] + [f"- {line}" for line in unusable] + [""]
-    if report.assumptions:
-        out += ["## What this depends on", ""] + [f"- {a}" for a in report.assumptions] + [""]
+    dependencies = list(report.assumptions)
+    if request.wants("preauth_letters"):
+        selected = set(selected_plans(report)[0])
+        for member in report.members:
+            pending = {}
+            for line in member.lines:
+                plans = tuple(sorted(share.plan for share in line.shares if share.plan in selected
+                                     and _requirement(report, line, share.plan) == (True, "pending")))
+                if plans:
+                    pending.setdefault(plans, []).append(line)
+            for plans, lines in pending.items():
+                labels = " and ".join(report.plan_labels[plan] for plan in plans)
+                dependencies.append(f"Pre-authorization for {member.name}'s {_what(lines)} is still pending with {labels}.")
+    if dependencies:
+        out += ["## What this depends on", ""] + [f"- {a}" for a in dependencies] + [""]
     return "\n".join(out).rstrip() + "\n"
 
 
