@@ -1,0 +1,51 @@
+{
+  "_note": "Invented assessment fixtures for the mock insurer APIs. Member ids are opaque; documents are matched to members by the names listed here. Money is rupees as strings.",
+  "members": [
+    {"member": "MBR-1001", "name": "Aarav Sen"},
+    {"member": "MBR-1002", "name": "Priya Sen"}
+  ],
+  "plans": [
+    {"plan": "A", "insurer": "Insurer1"},
+    {"plan": "B", "insurer": "Insurer2"}
+  ],
+  "enrollments": [
+    {"member": "MBR-1002", "plan": "A", "role": "employee", "start": "2026-01-01"},
+    {"member": "MBR-1002", "plan": "B", "role": "dependent", "start": "2026-01-01"},
+    {"member": "MBR-1001", "plan": "B", "role": "employee", "start": "2026-01-01"},
+    {"member": "MBR-1001", "plan": "A", "role": "dependent", "start": "2026-01-01"}
+  ],
+  "terms": [
+    {"member": "MBR-1001", "plan": "B", "period_start": "2026-01-01", "period_end": "2026-12-31", "deductible_remaining": "20000", "share_percent": "80", "limit_remaining": "400000"},
+    {"member": "MBR-1001", "plan": "A", "period_start": "2026-01-01", "period_end": "2026-12-31", "deductible_remaining": "10000", "share_percent": "90", "limit_remaining": "100000"},
+    {"member": "MBR-1002", "plan": "A", "period_start": "2026-01-01", "period_end": "2026-12-31", "deductible_remaining": "5000", "share_percent": "90", "limit_remaining": "50000"},
+    {"member": "MBR-1002", "plan": "B", "period_start": "2026-01-01", "period_end": "2026-12-31", "deductible_remaining": "2000", "share_percent": "80", "limit_remaining": "10000"}
+  ],
+  "benefits": [
+    {"plan": "A", "code": "29888", "covered": true, "allowed": "330000", "clinical_requirement": "acl_tear"},
+    {"plan": "B", "code": "29888", "covered": true, "allowed": "330000", "clinical_requirement": "acl_tear"},
+    {"plan": "A", "code": "29881", "covered": true, "allowed": "90000", "clinical_requirement": "meniscus_tear"},
+    {"plan": "B", "code": "29881", "covered": true, "allowed": "90000", "clinical_requirement": "meniscus_tear"},
+    {"plan": "A", "code": "PT-AGGREGATE", "covered": true, "allowed": "30000"},
+    {"plan": "B", "code": "PT-AGGREGATE", "covered": true, "allowed": "30000"}
+  ],
+  "provider_contract": [
+    {"code": "29888", "allowed": "330000"},
+    {"code": "29881", "allowed": "90000"},
+    {"code": "PT-AGGREGATE", "allowed": "30000"}
+  ],
+  "authorizations": [
+    {"plan": "A", "code": "29888", "required": true, "status": "pending"},
+    {"plan": "B", "code": "29888", "required": true, "status": "pending"},
+    {"plan": "A", "code": "29881", "required": true, "status": "pending"},
+    {"plan": "B", "code": "29881", "required": true, "status": "pending"},
+    {"plan": "A", "code": "PT-AGGREGATE", "required": false},
+    {"plan": "B", "code": "PT-AGGREGATE", "required": false}
+  ],
+  "code_categories": [
+    {"code": "97161", "category": "physical_therapy"},
+    {"code": "97110", "category": "physical_therapy"}
+  ],
+  "aggregate_codes": [
+    {"category": "physical_therapy", "code": "PT-AGGREGATE"}
+  ]
+}
