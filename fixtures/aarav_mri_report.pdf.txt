@@ -1,0 +1,5 @@
+MRI knee report
+Patient: Aarav Sen
+Impression:
+Complete tear of the anterior cruciate ligament (ACL).
+Medial meniscus tear.
