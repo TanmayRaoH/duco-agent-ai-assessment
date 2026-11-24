@@ -34,7 +34,7 @@ Intake supplies the fields the handoff must pass on explicitly.
 
 ## Use input files
 
-Install the Python requirements into the project environment and make Tesseract OCR with English language data available on PATH. Place the four named input files in `inputs/` and run:
+Install the Python requirements (`pypdf` reads text PDFs and `Pillow` lets scans be read more than once) into the project environment, and install Tesseract OCR with English language data. Place the four named input files in `inputs/` and run:
 
 ```powershell
 python -m venv .venv
@@ -42,17 +42,74 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m duco.intake inputs
 ```
 
-OCR may miss handwriting or produce ambiguous amounts. The PDF reader extracts embedded text and flags empty output for review. JSON includes source text and review issues, so keep input files and run output local. The sample amounts are billed charges and the estimate is prospective.
+Tesseract is found from the `TESSERACT_CMD` environment variable, then `PATH`, then `C:\Program Files\Tesseract-OCR\tesseract.exe`. JSON includes source text and review issues, so keep input files and run output local. The sample amounts are billed charges and the estimate is prospective.
 
-## Verify the intake
+### Scans are read three times
 
-Run the full suite with the project environment, so the PDF tests run instead of being skipped:
+Tesseract's own confidence is not a safe gate. In testing, a misread total (`36,000` for `30,000`) scored 90 while a correct read in the same batch scored 35. A misread date such as `2028-11-11` is still a valid date, so it passes every sanity check.
+
+So each scanned image is read three independent ways: as it is, as an enlarged copy with stretched contrast, and as a black-and-white copy. Each field (patient name, invoice total, service dates, each estimate line, each MRI finding) is released only if at least two reads give it and none contradicts it. A majority is not enough: two matching wrong reads cannot outvote a third that disagrees. A field that fails the check is cleared and flagged, and the rest of the document is still used. If a scan cannot be read a second time (for example Pillow is missing), none of it is used. A text PDF and a text file are read directly and need no cross-check.
+
+Across 48 degraded test scans, no wrong value was released. The cost is caution: about half of the heavily degraded scans are held for review. Handwriting is not generated or tested and should be treated as unverified.
+
+### Real-format demo inputs
+
+```powershell
+.\.venv\Scripts\python.exe -m duco.synthetic inputs                    # clean PNG, JPG, text PDF and the message
+.\.venv\Scripts\python.exe -m duco.synthetic inputs_noisy --noisy --seed 4   # the same, degraded like a poor scan
+```
+
+The output is deterministic, so a seed that fooled one OCR read can be reproduced exactly.
+
+## Verify
+
+Run the full suite with the project environment, so the PDF and real-OCR tests run instead of being skipped:
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-OCR is tested through a mocked Tesseract call, so no OCR install is needed to run the suite. File-mode verification with real scans is still open: handwritten and heavily degraded scans need verification.
+Without `pypdf`, Pillow or Tesseract, the tests that need them are skipped, not failed.
+
+## Run the agent workflow
+
+The workflow runs the whole claim in four named stages, saves its state after each step, and can stop and carry on.
+
+```powershell
+# 1. Start. The estimate states no surgery date, so the run pauses and says what it needs.
+.\.venv\Scripts\python.exe -m duco.workflow start inputs --out outputs --audio
+
+# 2. Supply the date (and the range of dates it could plausibly be), and resume.
+.\.venv\Scripts\python.exe -m duco.workflow resume --surgery-date 2026-12-15 --window 2026-12-01:2026-12-31
+
+# Or look at where it is, or continue with the surgery on hold.
+.\.venv\Scripts\python.exe -m duco.workflow status
+.\.venv\Scripts\python.exe -m duco.workflow resume --proceed-without-date
+```
+
+| Stage | What it does | Can pause for |
+| --- | --- | --- |
+| `evidence_review` | Reads the four inputs (OCR with cross-checking, PDF text, text) and the user's message. | |
+| `insurer_lookup` | Matches patients to members and asks the insurers. Reads only. | the surgery date, or an insurer that cannot be reached |
+| `financial_validation` | Runs the COB engine, then recomputes every figure independently. | |
+| `output_generation` | Verifies, then writes the response, breakdown, letters, visual and audio. | |
+
+- **A missing surgery date pauses the run.** Nothing is looked up or written while it waits. Give a date with its window to get a conditional estimate, or choose to continue and the surgery stays on hold.
+- **An insurer outage pauses the run too.** A timed-out lookup is retried (twice by default). If the insurer is still unreachable the run pauses, no figure is made from partial answers, and any earlier outputs are marked stale. Lookups only read, so resuming is always safe.
+- **Resuming re-does only what the new evidence affects.** The scans are not read again unless an input file changed. A new surgery date, a changed insurer data file, or a changed input recomputes the lookup, the figures and the outputs. A run where nothing changed does nothing, and edited or deleted output files are written again.
+- **The state is saved atomically** in `.duco_state/` (ignored by git) after every step. A crash part-way is picked up from that stage. A second run cannot use the same state at once, a stale lock from a dead run is cleared, and a corrupt state file is reported and left untouched.
+- **Exit codes:** 0 complete, 1 failed, 10 waiting for input, 11 waiting for an insurer, 12 complete with a warning (for example the audio could not be made).
+
+The state folder holds the full text of the documents, so it must stay local.
+
+## Answers to the user's message
+
+The agent reads the message and answers what was asked: which plan pays first, what each person may owe, and which pre-authorization letters are needed. Matching is by phrase, so a paraphrase works ("who covers the bills first", "from our own pocket", "authorization paperwork"). The answers appear in `response.md` and at the start of the audio, in the order asked.
+
+- A request the user declined ("no need for the pre-auth letters") is never acted on: no letters are drafted, and the response says so.
+- If the user names an insurer, letters are drafted for that insurer only. A name that matches no insurer is reported.
+- If nothing is recognised, all three questions are answered and the response says it could not tell what was asked.
+- An answer for a person whose inputs are on hold says why. Every document that could not be used is named in the response and the audio, so none is dropped silently.
 
 ## Run the whole claim
 
@@ -89,6 +146,7 @@ Add `--audio` to also speak the briefing into `briefing.wav` with the Windows sp
 
 | File | Contents |
 | --- | --- |
+| `response.md` | The answers to the user's message, in the order asked, quoting what was asked, with the documents that could not be used and what the answers depend on. |
 | `payment_breakdown.md` | Each person's lines: billed, provider write-off, what each plan pays (first payer first), what you pay, and the reason for the payment order. Assumptions, held inputs and open items are listed. |
 | `letters/preauth_<plan>_<member>.txt` | One draft pre-authorization letter per insurer and person, listing the procedures that still need authorization on that plan. It carries that plan's own figures, authorization status and role, quotes the MRI sentence behind each procedure, names the other coverage, and lists open items. The date, sender, surgeon, facility, diagnosis code and policy number are bracketed placeholders. |
 | `cost_flow.svg` | Where each rupee of the bill goes: billed, provider write-off, each plan in payment order, and what you pay. A person on hold gets a grey box with the reason and no figures. |
@@ -194,7 +252,8 @@ The pipeline uses read-only insurer lookups to estimate claims. When a claim is 
 ## Remaining milestones
 
 1. Done: the COB engine, ledger and mock data (`duco/cob.py`, `duco/mock_data.py`, `fixtures/mock_insurers.json`), intake without guessing, and the end-to-end pipeline from documents to a validated result (`duco/insurers.py`, `duco/handoff.py`, `duco/validate.py`, `duco/pipeline.py`).
-2. Add agent state transitions for evidence review, tool retries, coverage lookup and financial validation. Today the pipeline runs these in a fixed order, retries a timed-out lookup, and holds anything unresolved. A workflow layer would add explicit states and a way to resume after the user supplies a missing input.
-3. Done: the payment breakdown, draft letters, cost flow visual and audio briefing (`duco/outputs.py`), all built from one validated result and verified against it before they are written. Still open: the user's transcript is not parsed, so the outputs do not yet answer its three asks by name, and the letters have no sender or clinic details because the data holds none.
+2. Done: the resumable workflow with explicit states (`duco/workflow.py`). It pauses for a missing surgery date or an unreachable insurer, resumes when the input arrives, and re-does only what the new evidence affects.
+3. Done: the payment breakdown, response to the user's message, draft letters, cost flow visual and audio briefing (`duco/outputs.py`, `duco/transcript.py`), all built from one validated result and verified against it before they are written.
+4. Still open: handwriting is unverified; the letters have no sender or clinic details because the data holds none; and the workflow estimates only. It does not finalize claims or submit payments, although the ledger and the insurer's idempotent payment recording that a finalizing stage would use are in place and tested.
 
 Use a private GitHub repository and feature branches with semantic commits and pull requests into `main`.
