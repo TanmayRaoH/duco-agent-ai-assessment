@@ -23,6 +23,14 @@ python -m duco.intake inputs
 
 OCR may miss handwriting or produce ambiguous amounts. The PDF reader extracts embedded text and flags empty output for review. JSON includes source text and review issues, so keep input files and run output local. The sample amounts are billed charges and the estimate is prospective.
 
+## Verify the intake
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+File-mode verification used generated PNG and JPG images with printed text, a text-searchable PDF, and the mock transcript. A blank image, blank PDF, missing transcript, and malformed OCR charge were also checked. Handwritten and heavily degraded scans still need verification.
+
 ## Remaining milestones
 
 1. Model both insurers with explicit mock terms for allowed charges, deductibles, coinsurance, secondary coordination, benefit limits and prior authorization. Validate payment conservation and claim sequencing.

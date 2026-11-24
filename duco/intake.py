@@ -14,7 +14,13 @@ DOCUMENTS = {
     "user_query.txt": "transcript",
 }
 
-AMOUNT = r"(?:₹|INR|Rs\.?)\s*([\d,]+(?:\.\d{1,2})?)(?![\d.,])"
+AMOUNT = (
+    r"(?:₹|\bINR\b|\bRs\.?)\s*"
+    r"([0-9,]+(?:\.[0-9]{1,2})?)(?![\w.,])"
+)
+MONEY_GROUPING = re.compile(
+    r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,2}(?:,[0-9]{2})+,[0-9]{3})"
+)
 
 
 def extract(path):
@@ -44,13 +50,20 @@ def extract(path):
 
 
 def amount_paise(raw):
-    rupees, _, fraction = raw.replace(",", "").partition(".")
-    return int(rupees) * 100 + int(fraction.ljust(2, "0"))
+    rupees, _, fraction = raw.partition(".")
+    if not MONEY_GROUPING.fullmatch(rupees):
+        return None
+    return int(rupees.replace(",", "")) * 100 + int(fraction.ljust(2, "0"))
 
 
 def invoice_evidence(content, issues):
-    totals = re.findall(r"(?im)^\s*(?:grand\s+)?total(?:\s+(?:due|charges))?\s*[:=-]?\s*" + AMOUNT, content)
-    if len(totals) != 1:
+    total_lines = re.findall(
+        r"(?im)^[ \t]*(?:grand[ \t]+)?total(?:[ \t]+(?:due|charges))?\b[^\r\n]*",
+        content,
+    )
+    totals = re.findall(AMOUNT, total_lines[0], re.I) if len(total_lines) == 1 else []
+    total = amount_paise(totals[0]) if len(totals) == 1 else None
+    if total is None:
         issues.append("Verify the invoice total against the source.")
     candidates = []
     for pattern, code in (
@@ -62,7 +75,7 @@ def invoice_evidence(content, issues):
             candidates.append({"code": code, "evidence": match.group(), "status": "needs provider confirmation"})
     issues.append("Confirm procedure codes, evaluation complexity and any billed units with the clinic.")
     return {
-        "total_paise": amount_paise(totals[0]) if len(totals) == 1 else None,
+        "total_paise": total,
         "procedure_candidates": candidates,
         "date_strings": re.findall(r"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})\b", content),
     }
@@ -72,9 +85,10 @@ def estimate_evidence(content, issues):
     lines = []
     for line in content.splitlines():
         code = re.search(r"\bCPT\s*[:#]?\s*(\d{5})\b", line, re.I)
-        amounts = re.findall(AMOUNT, line)
-        if code and len(amounts) == 1:
-            lines.append({"code": code[1], "amount_paise": amount_paise(amounts[0]), "evidence": line.strip()})
+        amounts = re.findall(AMOUNT, line, re.I)
+        amount = amount_paise(amounts[0]) if len(amounts) == 1 else None
+        if code and amount is not None:
+            lines.append({"code": code[1], "amount_paise": amount, "evidence": line.strip()})
         elif code or re.search(r"\bCPT\b", line, re.I):
             issues.append("Verify a procedure line with an unreadable code or ambiguous charge.")
     if not lines:
