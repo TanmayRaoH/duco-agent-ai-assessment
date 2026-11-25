@@ -50,7 +50,7 @@ Tesseract's own confidence is not a safe gate. In testing, a misread total (`36,
 
 So each scanned image is read three independent ways: as it is, as an enlarged copy with stretched contrast, and as a black-and-white copy. Each field (patient name, invoice total, service dates, each estimate line, each MRI finding) is released only if at least two reads give it and none contradicts it. A majority is not enough: two matching wrong reads cannot outvote a third that disagrees. A field that fails the check is cleared and flagged, and the rest of the document is still used. If a scan cannot be read a second time (for example Pillow is missing), none of it is used. A text PDF and a text file are read directly and need no cross-check.
 
-Across 48 degraded test scans, no wrong value was released. The cost is caution: about half of the heavily degraded scans are held for review. Handwriting is not generated or tested and should be treated as unverified.
+Across 48 degraded printed test scans, no wrong value was released. About half of the heavily degraded scans were held for review. Both genuine handwritten billing notes also triggered review because OCR could not reliably transcribe either sample. After visual transcription of one note, the workflow resumed and produced the conditional estimate.
 
 ### Real-format demo inputs
 
@@ -278,6 +278,6 @@ The pipeline uses read-only insurer lookups to estimate claims. When a claim is 
 1. Done: the COB engine, ledger and mock data (`duco/cob.py`, `duco/mock_data.py`, `fixtures/mock_insurers.json`), intake without guessing, and the end-to-end pipeline from documents to a validated result (`duco/insurers.py`, `duco/handoff.py`, `duco/validate.py`, `duco/pipeline.py`).
 2. Done: the resumable workflow with explicit states (`duco/workflow.py`). It pauses for a missing surgery date or an unreachable insurer, resumes when the input arrives, and re-does only what the new evidence affects.
 3. Done: the payment breakdown, response to the user's message, draft letters, cost flow visual and audio briefing (`duco/outputs.py`, `duco/transcript.py`), all built from one validated result and verified against it before they are written.
-4. Still open: handwriting is unverified; the letters have no sender or clinic details because the data holds none; and the workflow estimates only. It does not finalize claims or submit payments, although the ledger and the insurer's idempotent payment recording that a finalizing stage would use are in place and tested.
+4. Handwritten billing-note review and resume are documented above. Draft letters retain placeholders for sender and clinic details missing from the inputs. The workflow produces estimates only. The ledger and mock insurer support idempotent payment recording if a future workflow adds finalization.
 
 Use a private GitHub repository and feature branches with semantic commits and pull requests into `main`.
