@@ -349,6 +349,11 @@ def build_claim(intake: dict, api, options: HandoffOptions | None = None) -> Han
 
 
 def _invoice_line(evidence, member, builder):
+    if evidence.get("billing_note", {}).get("status") == "needs_review":
+        builder.hold("invoice", "billing note", [
+            "The billing note needs clinic confirmation before the remaining patient balance can be estimated."
+        ], member)
+        return
     billed = evidence.get("total_paise")
     if billed is None:
         builder.hold("invoice", "total", ["The invoice total is unresolved, zero or ambiguous; no charge can be passed on."], member)
