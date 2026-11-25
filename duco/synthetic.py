@@ -10,6 +10,7 @@ These are printed text, not handwriting. Handwriting is not generated and is not
 """
 
 import argparse
+import json
 import random
 from pathlib import Path
 
@@ -90,10 +91,15 @@ def text_pdf(lines) -> bytes:
     return out + str(xref).encode() + b"\n%%EOF"
 
 
-def write_inputs(directory, degraded: dict | None = None, seed: int = 1, size: int = 30) -> list:
+def write_inputs(directory, degraded: dict | None = None, seed: int = 1, size: int = 30, *, note_template=False) -> list:
     """Write the four inputs in their real formats. `degraded` (a dict of degrade settings) applies to the images."""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
+    layout = directory / "priya_pt_invoice.note.json"
+    if note_template and degraded:
+        raise ValueError("Generate the aligned note template without image degradation.")
+    if layout.exists() and not note_template:
+        raise ValueError("Use a fresh directory for inputs without a billing-note layout.")
     written = []
     for name, source in SOURCES.items():
         text = (FIXTURES / source).read_text(encoding="utf-8")
@@ -103,7 +109,18 @@ def write_inputs(directory, degraded: dict | None = None, seed: int = 1, size: i
         elif name.endswith(".pdf"):
             target.write_bytes(text_pdf(text.splitlines()))
         else:
-            image = render_text_image(text, size)
+            if note_template and name == "priya_pt_invoice.png":
+                from PIL import Image, ImageDraw
+
+                body = "\n".join(line for line in text.splitlines() if not line.startswith("Billing note:"))
+                header = render_text_image(body + "\nBilling note (write below):", size)
+                image = Image.new("L", (header.width, header.height + 150), 255)
+                image.paste(header)
+                box = [40, header.height, image.width - 40, image.height - 25]
+                ImageDraw.Draw(image).rectangle((box[0]-1, box[1]-1, box[2], box[3]), outline=0)
+                layout.write_text(json.dumps({"image_size": list(image.size), "box": box}), encoding="utf-8")
+            else:
+                image = render_text_image(text, size)
             if degraded:
                 image = degrade(image, seed=seed, **degraded)
             image.save(target, **({"quality": 92} if name.endswith(".jpg") else {}))
@@ -116,8 +133,9 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--noisy", action="store_true", help="degrade the images like a poor scan")
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--note-template", action="store_true", help="include an empty billing-note box and crop coordinates")
     args = parser.parse_args()
-    for path in write_inputs(args.directory, MODERATE if args.noisy else None, args.seed):
+    for path in write_inputs(args.directory, MODERATE if args.noisy else None, args.seed, note_template=args.note_template):
         print(path)
 
 

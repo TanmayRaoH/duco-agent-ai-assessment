@@ -4,6 +4,8 @@ The cross-check logic needs no OCR engine. The real-file tests need Pillow and T
 """
 
 import importlib.util
+import hashlib
+import json
 import shutil
 import sys
 import tempfile
@@ -346,6 +348,63 @@ class SyntheticInputTests(unittest.TestCase):
 
 @REAL
 class RealScanTests(unittest.TestCase):
+    def test_marked_note_is_separate_from_the_billed_total(self):
+        from datetime import date
+        from PIL import Image, ImageDraw
+        from duco.handoff import AssumedDate, HandoffOptions
+        from duco.insurers import MockInsurerAPI
+        from duco.pipeline import run_pipeline
+        from duco.outputs import build_outputs
+
+        folder = self.root / "billing-note-template"
+        synthetic.write_inputs(folder, note_template=True)
+        path = folder / "priya_pt_invoice.png"
+        layout = folder / "priya_pt_invoice.note.json"
+        box = json.loads(layout.read_text())["box"]
+        with Image.open(path) as original:
+            blank = original.copy()
+        for note, status in (("", "blank"), ("Payment pending", "payment_pending"),
+                             ("INR 5,000 received", "needs_review"), ("scribble", "needs_review")):
+            with self.subTest(note=note):
+                image = blank.copy()
+                draw = ImageDraw.Draw(image)
+                x, y = box[0] + 12, box[1] + 12
+                if note == "scribble":
+                    draw.line([(x, y+20), (x+11, y), (x+18, y+29), (x+25, y+5)], fill=0, width=3)
+                elif note:
+                    draw.text((x, y), note, font=synthetic._font(36), fill=0)
+                image.save(path)
+                evidence = intake.run(folder)
+                invoice = evidence["documents"]["invoice"]["evidence"]
+                self.assertEqual(invoice["total_paise"], 3_000_000)
+                self.assertEqual(invoice["billing_note"]["status"], status)
+                options = HandoffOptions(surgery_date=AssumedDate(date(2026,12,15), date(2026,12,1), date(2026,12,31), "test"))
+                result = run_pipeline(evidence, MockInsurerAPI.from_file(FIXTURES / "insurer_data.json"), options)
+                _, outputs = build_outputs(result)
+                self.assertIn("₹19,000", outputs["response"])
+                if status == "needs_review":
+                    self.assertIn("billing note", outputs["response"])
+                    self.assertNotIn("₹3,100", outputs["response"])
+                    self.assertEqual(result.status, "hold")
+                else:
+                    self.assertIn("₹3,100", outputs["response"])
+        spec = json.loads(layout.read_text())
+        review = {"box": box, "image_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                  "reviewer": "fixture reviewer", "text": "Payment Pending"}
+        spec["review"] = review
+        for transcription, expected in (("Payment Pending", "payment_pending"), ("INR 5,000 received", "needs_review")):
+            review["text"] = transcription
+            layout.write_text(json.dumps(spec))
+            note = intake.run(folder)["documents"]["invoice"]["evidence"]["billing_note"]
+            self.assertEqual((note["status"], note["origin"], note["text"]), (expected, "reviewed_transcription", transcription))
+        review["image_sha256"] = "0" * 64
+        layout.write_text(json.dumps(spec))
+        self.assertNotIn("evidence", intake.run(folder)["documents"]["invoice"])
+        layout.write_text("{}")
+        invoice = intake.run(folder)["documents"]["invoice"]
+        self.assertNotIn("evidence", invoice)
+        self.assertIn("coordinates", invoice["issues"][0])
+
     """Real Tesseract on real PNG, JPG and PDF files."""
 
     @classmethod

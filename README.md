@@ -63,6 +63,30 @@ The output is deterministic, so a seed that fooled one OCR read can be reproduce
 
 ## Verify
 
+### Billing-note demo
+
+Run `python -m duco.synthetic inputs/note-demo --note-template` in the project environment.
+The generated invoice has a blank box. Write inside it with a pen tool, save the PNG at its original dimensions,
+and run the workflow on `inputs/note-demo`. For a photographed or rescanned form, update the companion
+`priya_pt_invoice.note.json` to the new image dimensions (width, height) and the note's interior pixel
+coordinates (left, top, right, bottom, excluding the border). The layout must match the actual image position.
+Invoices without that layout use the standard full-page OCR path.
+
+The template path reads the note separately and masks its region when extracting printed charges and dates.
+An empty white box is a control. Agreement on “Payment pending” permits the existing conditional estimate.
+Other text, possible payments and unreadable marks require clinic review before quoting the patient's balance.
+The evidence records the source image, region and OCR reads. Tests exercise the workflow with rendered notes
+and unreadable strokes. On a user-supplied handwritten “Payment Pending” sample, the OCR reads
+were empty. The workflow held the balance until a visual transcription was supplied.
+
+If OCR cannot transcribe a note, a reviewer can read the original and add a `review` object to
+`priya_pt_invoice.note.json`. Set `review.text` to the exact transcription, `review.reviewer` to
+the reviewer identifier, `review.box` to the reviewed pixel coordinates, and `review.image_sha256`
+to the lowercase SHA-256 of the invoice PNG. Resume the workflow to re-evaluate the case.
+A review for different pixels or an edited file is rejected. The evidence retains the raw OCR reads.
+Only a reviewed “Payment pending” can release this note hold; payments or corrections still need
+clinic reconciliation. A reviewed transcription documents what the image says, not insurer authorization.
+
 Run the full suite with the project environment, so the PDF and real-OCR tests run instead of being skipped:
 
 ```powershell

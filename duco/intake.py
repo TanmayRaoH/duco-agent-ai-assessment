@@ -16,6 +16,7 @@ anything unclear is left unresolved with a review reason instead of being guesse
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -791,6 +792,8 @@ def ocr_alternates(path):
 def sibling_issues(directory, name):
     """Review reasons for other files that share an input's name but cannot be (or were not) read."""
     ignored = {name, name + ".txt"}
+    if name == "priya_pt_invoice.png":
+        ignored.add("priya_pt_invoice.note.json")
     found = []
     try:
         candidates = sorted(directory.glob(glob.escape(Path(name).stem) + ".*"))
@@ -808,13 +811,80 @@ def sibling_issues(directory, name):
     return found
 
 
+def _separate_invoice_note(invoice, layout, folder):
+    """Crop the declared note region and mask it for all printed-field OCR passes."""
+    from PIL import Image, ImageDraw
+
+    spec = json.loads(layout.read_text(encoding="utf-8-sig"))
+    with Image.open(invoice) as source:
+        if not isinstance(spec, dict) or spec.get("image_size") != list(source.size):
+            raise ValueError("The note layout does not match the invoice dimensions.")
+        box = spec.get("box")
+        if not isinstance(box, list) or len(box) != 4 or any(type(v) is not int for v in box):
+            raise ValueError("Invalid billing note region.")
+        left, top, right, bottom = box
+        if not (0 <= left < right <= source.width and 0 <= top < bottom <= source.height):
+            raise ValueError("Billing note region outside invoice.")
+        page = source.convert("RGB")
+        crop = page.crop(box)
+    ImageDraw.Draw(page).rectangle((left, top, right - 1, bottom - 1), fill="white")
+    page_path = folder / invoice.name
+    page.save(page_path)
+    note = {"box": box, "source": invoice.name, "status": "needs_review", "reads": {}}
+    # Only a uniformly white crop proves the generated control is empty.
+    if crop.getextrema() == ((255, 255),) * 3:
+        note["status"] = "blank"
+    else:
+        crop_path = folder / "billing-note.png"
+        crop.save(crop_path)
+        raw, _ = extract(crop_path)
+        reads = {"default": raw, **ocr_alternates(crop_path)}
+        note["reads"] = reads
+        normalized = {key: " ".join(text.casefold().split()).rstrip(".") for key, text in reads.items()}
+        agreement, value = _agreement(normalized)
+        if agreement == "agree":
+            note["text"] = next(reads[k].strip() for k in reads if normalized[k] == value)
+            if value == "payment pending":
+                note["status"] = "payment_pending"
+    if "review" in spec:
+        review = spec["review"]
+        if not isinstance(review, dict) or review.get("box") != box or review.get("image_sha256") != hashlib.sha256(invoice.read_bytes()).hexdigest():
+            raise ValueError("The note review does not match this image and region.")
+        if not all(isinstance(review.get(k), str) and review[k].strip() for k in ("text", "reviewer")):
+            raise ValueError("A note review requires a transcription and reviewer.")
+        if note["status"] == "blank":
+            raise ValueError("The reviewed region contains no writing.")
+        note.update(text=review["text"].strip(), reviewer=review["reviewer"].strip(),
+                    origin="reviewed_transcription", image_sha256=review["image_sha256"])
+        note["status"] = ("payment_pending" if " ".join(note["text"].casefold().split()).rstrip(".") == "payment pending"
+                          else "needs_review")
+    return page_path, note
+
+
 def run(directory, simulated=False):
+    layout = directory / "priya_pt_invoice.note.json"
+    if simulated or not layout.is_file():
+        return _run(directory, simulated)
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            path, note = _separate_invoice_note(directory / "priya_pt_invoice.png", layout, Path(folder))
+        except (OSError, ValueError, ImportError, subprocess.SubprocessError):
+            path, note = None, {"status": "needs_review", "source": "priya_pt_invoice.png"}
+        return _run(directory, simulated, path, note)
+
+
+def _run(directory, simulated, invoice_path=None, note=None):
     documents = {}
     for name, role in DOCUMENTS.items():
         issues = []
         siblings = sibling_issues(directory, name)
+        if role == "invoice" and note is not None and invoice_path is None:
+            documents[role] = {"source": name, "issues": [
+                "The billing-note region could not be checked. Verify its coordinates and supply a legible invoice."
+            ] + siblings}
+            continue
         try:
-            path = directory / name
+            path = invoice_path if role == "invoice" and invoice_path else directory / name
             if simulated and path.suffix != ".txt":
                 content = Path(f"{path}.txt").read_text(encoding="utf-8-sig")
                 method = "simulated transcription"
@@ -864,6 +934,10 @@ def run(directory, simulated=False):
                 else:
                     alternates[read_name] = None
             agreement = cross_check_ocr(role, label, evidence, alternates, issues)
+        if role == "invoice" and note is not None:
+            evidence["billing_note"] = note
+            if note["status"] == "needs_review":
+                issues.append("Verify the handwritten billing note and any payment or adjustment with the clinic.")
         issues.extend(siblings)
         documents[role] = {"source": name, "method": method, "text": content, "evidence": evidence, "issues": issues}
         if agreement is not None:
