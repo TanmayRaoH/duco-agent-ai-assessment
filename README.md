@@ -168,6 +168,8 @@ A member with anything on hold shows no figures at all. The other member's figur
 
 Add `--audio` to also speak the briefing into `briefing.wav` with the Windows speech engine. Without it, the script and SSML are still written. If the engine is unavailable the other files are kept and the command exits with an error that names the problem. `outputs/` is ignored by git.
 
+After a run with `--audio`, double-click `outputs\briefing.wav` in File Explorer or run `Invoke-Item .\outputs\briefing.wav` from the repository folder in PowerShell to play it in your default audio player.
+
 | File | Contents |
 | --- | --- |
 | `response.md` | The answers to the user's message, in the order asked, quoting what was asked, with the documents that could not be used and what the answers depend on. |
